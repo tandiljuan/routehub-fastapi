@@ -53,8 +53,8 @@ class BksOptimizationCreate(BaseModel):
 
     options: dict[str, Any] | None = Field(
         default=None,
-        description="vepathos-bks-optimizer options (recipe, objective, fleet, effort, stop, solutions); "
-                    "the service validates them",
+        description="vepathos-bks-optimizer options (recipe, objective, effort, stop, solutions); the fleet is "
+                    "not an option, it comes from the lot's plan; the service validates them",
     )
     label: str | None = Field(default=None, max_length=120)
 
