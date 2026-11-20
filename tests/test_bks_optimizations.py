@@ -425,3 +425,50 @@ class TestLatestPlan(_BksCase):
         self.db.commit()
         self.db.expire_all()
         self.assertEqual([p.id for p in self.db.get(DeliveryLot, lot_id).plans], [800, 900])
+
+
+class KeyedBks(FakeBks):
+    """The service's idempotency: one optimization per key, each with the status the test sets."""
+
+    def __init__(self):
+        super().__init__()
+        self.by_key, self.status = {}, {}
+
+    def submit(self, company_id, body, key):
+        self._call("submit", company_id, body, key)
+        oid = self.by_key.setdefault(key, f"bko_{len(self.by_key):012d}")
+        self.status.setdefault(oid, "queued")
+        return {"optimization_id": oid, "status": "queued", "poll_after_seconds": 5}
+
+    def get(self, company_id, oid):
+        self._call("get", company_id, oid)
+        return {"optimization_id": oid, "status": self.status[oid]}
+
+
+class TestSearchAgain(_BksCase):
+    """Searching again with the same options: the same search while it runs, a new one once it has finished."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = KeyedBks()
+
+    def test_a_second_click_while_it_runs_returns_the_same_search(self):
+        lot_id, _ = self._processed_lot()
+        first = self._post(lot_id, options={"recipe": "rapida"})
+        self.fake.status[first["optimization_id"]] = "running"
+        again = self._post(lot_id, options={"recipe": "rapida"})
+        self.assertEqual(again["optimization_id"], first["optimization_id"])
+
+    def test_after_it_finished_or_was_cancelled_a_new_search_starts(self):
+        lot_id, _ = self._processed_lot()
+        first = self._post(lot_id, options={"recipe": "rapida"})
+        self.fake.status[first["optimization_id"]] = "cancelled"
+        second = self._post(lot_id, options={"recipe": "rapida"})
+        self.assertNotEqual(second["optimization_id"], first["optimization_id"])
+        self.fake.status[second["optimization_id"]] = "completed"
+        third = self._post(lot_id, options={"recipe": "rapida"})
+        self.assertNotIn(third["optimization_id"], (first["optimization_id"], second["optimization_id"]))
+        keys = [c[3] for c in self.fake.calls if c[0] == "submit"]
+        self.assertTrue(keys[-1].endswith("-r2"))
+        self.assertEqual(len(self.db.exec(select(BksOptimization).where(
+            BksOptimization.delivery_lot_id == lot_id)).all()), 3)

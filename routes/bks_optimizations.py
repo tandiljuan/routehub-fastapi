@@ -46,6 +46,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/lots", tags=["bks-optimizations"])
 
 BUSY = (DeliveryLotState.PROCESSING, DeliveryLotState.OPTIMIZING)
+# The idempotency key comes from the lot, its plan and the options, so a second click while a search is queued or
+# running returns that search. Once it has finished, the same options start a new one: the key takes a suffix
+# (-r1, -r2, …) until it names an optimization that does not exist yet or is still running.
+FINISHED = {"completed", "failed", "cancelled"}
+MAX_RERUNS = 100
 
 
 class BksOptimizationCreate(BaseModel):
@@ -258,10 +263,15 @@ def bks_optimizations_post(id: int, body: BksOptimizationCreate, db: DbSession, 
     lot_db = _lot(db, id, company_id)
     request, plan_db, digest = _service_request(db, lot_db, body, keep=True)
     options = request["options"]
-    key = "lot-{}-plan-{}-{}".format(lot_db.id, plan_db.id, hashlib.sha256(
+    base = "lot-{}-plan-{}-{}".format(lot_db.id, plan_db.id, hashlib.sha256(
         (digest + json.dumps(options, sort_keys=True)).encode()).hexdigest()[:24])
     try:
-        accepted = client.submit(company_id, request, key)
+        for rerun in range(MAX_RERUNS):
+            key = base if rerun == 0 else f"{base}-r{rerun}"
+            accepted = client.submit(company_id, request, key)
+            known = db.get(BksOptimization, accepted["optimization_id"])
+            if known is None or client.get(company_id, accepted["optimization_id"]).get("status") not in FINISHED:
+                break
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
     row = db.get(BksOptimization, accepted["optimization_id"])
