@@ -253,5 +253,105 @@ class TestAppRequestScoping(unittest.TestCase):
         )
 
 
+class TestScopeSurvivesCommit(unittest.TestCase):
+    """A route that commits and then reads again starts a new transaction, and the pool may hand it another
+    connection. That connection carries whatever the last request left in the GUC: '' when that request's
+    transaction rolled back (every read-only request), or another company's id when it committed. The scope has to
+    be set again on every transaction of the request, wherever it lands.
+
+    Seen in prod on POST /lots/{id}/bks-optimizations: 500, invalid input syntax for type integer: "".
+    """
+
+    def setUp(self):
+        import main
+        from models.database import get_session
+        from sqlalchemy.pool import QueuePool
+        from sqlmodel import Session
+        from libs.rls import clear_current_company
+
+        self.main = main
+        app_url = _state["app_engine"].url
+        # Two idle connections, handed out first-in first-out like the app's pool: the transaction after a commit
+        # lands on the *other* one.
+        self.engine = create_engine(app_url, poolclass=QueuePool, pool_size=2, max_overflow=0)
+
+        def _override():
+            with Session(self.engine) as session:
+                try:
+                    yield session
+                finally:
+                    clear_current_company()
+
+        main.app.dependency_overrides[get_session] = _override
+        from fastapi.testclient import TestClient
+
+        self.client = TestClient(main.app, raise_server_exceptions=False)
+        self.headers = {"Authorization": f"Bearer {_state['raw_key']}"}
+        self.created: list[int] = []
+
+    def tearDown(self):
+        self.main.app.dependency_overrides.clear()
+        self.engine.dispose()
+        if self.created:
+            with _state["owner"].begin() as conn:
+                conn.execute(text("DELETE FROM vehicle WHERE id = ANY(:ids)"), {"ids": self.created})
+
+    def _leave_in_pool(self, *leftovers):
+        """Fill the pool with connections that earlier requests left scoped as ``leftovers`` says: "rolled_back"
+        (a read-only request: its set_config is undone and the GUC reads '') or a company id (a request that
+        committed: its scope stays on the connection)."""
+        conns = [self.engine.connect() for _ in leftovers]
+        for conn, left in zip(conns, leftovers):
+            if left == "rolled_back":
+                _scope(conn, 2)
+                conn.rollback()
+            else:
+                _scope(conn, left)
+                conn.commit()
+        for conn in conns:
+            conn.close()
+
+    def test_a_rolled_back_scope_reads_as_an_empty_string(self):
+        # The mechanism: not NULL (which the policy treats as "no rows") but '' — and ''::int is an error.
+        from sqlalchemy.exc import DataError
+
+        with _state["app_engine"].connect() as conn:
+            _scope(conn, 1)
+            conn.rollback()
+            self.assertEqual(conn.execute(text("SELECT current_setting('app.current_company', true)")).scalar(), "")
+            with self.assertRaises(DataError):
+                conn.execute(text("SELECT id FROM vehicle")).all()
+
+    def test_commit_then_read_on_a_connection_a_read_only_request_used(self):
+        self._leave_in_pool("rolled_back", "rolled_back")
+        r = self.client.post("/vehicles", headers=self.headers, json={"name": "after-commit"})
+        self.assertEqual(r.status_code, 201, r.text)
+        self.created.append(int(r.json()["id"]))
+        self.assertEqual(r.json()["name"], "after-commit")
+
+    def test_commit_then_read_on_a_connection_another_company_used(self):
+        self._leave_in_pool(2, 2)
+        r = self.client.post("/vehicles", headers=self.headers, json={"name": "after-commit-2"})
+        self.assertEqual(r.status_code, 201, r.text)
+        self.created.append(int(r.json()["id"]))
+        # ...and what it reads next is still its own company's, never the one the connection was left on.
+        listed = self.client.get("/vehicles", headers=self.headers)
+        self.assertEqual(listed.status_code, 200)
+        names = {v["name"] for v in listed.json()}
+        self.assertIn("mine", names)
+        self.assertNotIn("theirs", names)
+
+    def test_a_transaction_without_a_company_sees_nothing_whatever_the_connection_was_left_on(self):
+        # Fail closed: no rows, not the previous request's company and not a 500.
+        from sqlmodel import Session, select
+        from models.vehicle import Vehicle
+
+        for leftover in ("rolled_back", 2):
+            self.engine.dispose()
+            self._leave_in_pool(leftover, leftover)
+            with Session(self.engine) as session:
+                self.assertEqual(session.exec(select(Vehicle)).all(), [], leftover)
+
+
 if __name__ == "__main__":
     unittest.main()
