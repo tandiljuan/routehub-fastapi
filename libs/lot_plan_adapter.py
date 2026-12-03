@@ -612,8 +612,10 @@ def _merge_branch(cls, base, override):
         return override
     if override is None:
         return base
-    merged = base.model_dump(exclude_unset=True)
-    merged.update(override.model_dump(exclude_unset=True))
+    # exclude_none, not exclude_unset: a lot read back from the database has every field "set", the absent ones to null,
+    # and an override with only time_max wiped the fleet's stop limits (LID1, 02/12/2026: 169–444 became 55–276).
+    merged = base.model_dump(exclude_none=True)
+    merged.update(override.model_dump(exclude_none=True))
     return cls.model_validate(merged)
 
 

@@ -85,6 +85,25 @@ def _lot_stub() -> SimpleNamespace:
     )
 
 
+class RunLimitKeepsTheOtherFleetLimits(unittest.TestCase):
+    """The Duration override of a run travels as time_min/time_max on each vehicle. Once the lot is stored and read back
+    its other fields are explicit nulls, and they must not wipe the fleet's stop limits (LID1, 02/12/2026)."""
+
+    def test_stop_limits_survive_a_time_override_after_the_database(self):
+        links = [_link(alias="Truck", veh_id=1, name="Delivery truck", qty=15, stops_max=444),
+                 _link(alias="Bicycle", veh_id=2, name="Delivery bicycle", qty=8, stops_max=333)]
+        for link, stops_min in zip(links, (169, 111)):
+            link.run_profile.route.stops_min = stops_min
+        sent = LotConfig(vehicles=VehiclesConfig(
+            defaults=VehicleRunConfig(route=VehicleRouteConfig(time_min=0, time_max=360)),
+            overrides=[VehicleOverride(vehicle_id=a, route=VehicleRouteConfig(time_min=0, time_max=360)) for a in ("Truck", "Bicycle")]))
+        stored = LotConfig.model_validate(sent.model_dump(mode="json"))
+        for config in (sent, stored):
+            vehicles = build_plan_vehicles(links, _lot_stub(), config, fallback_stops_min=55, fallback_stops_max=276)
+            self.assertEqual({v.type: (v.deliveries_qty.min, v.deliveries_qty.max) for v in vehicles},
+                             {"Truck": (169, 444), "Bicycle": (111, 333)})
+
+
 class TestAdapterPerInstance(unittest.TestCase):
     def test_two_links_same_catalog_emit_two_plan_vehicles(self):
         links = [
