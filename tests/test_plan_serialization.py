@@ -255,6 +255,16 @@ class TestResultRouteMetricAliases(unittest.TestCase):
         data = _route_data_from_optimizer(route, 0)
         self.assertEqual(data["total_distance_km"], 808.3)
         self.assertEqual(data["total_duration_sec"], 81480)
+        self.assertNotIn("total_service_sec", data)  # an engine that does not report it: nothing is made up
+
+    def test_keeps_the_service_part_of_the_duration(self):
+        route = ResultRoute.model_validate({
+            "route_geometry": [[59.5, 10.7], [59.6, 10.8]],
+            "optimized_waypoints": [],
+            "total_duration_sec": 81480,
+            "total_service_sec": 9900,
+        })
+        self.assertEqual(_route_data_from_optimizer(route, 0)["total_service_sec"], 9900)
 
     def test_still_accepts_legacy_distance_km(self):
         route = ResultRoute.model_validate({

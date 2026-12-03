@@ -123,9 +123,42 @@ def test_per_vehicle_time_max_reaches_engine_as_strictest():
     assert rebalance.max_time_minutes_per_route == 300
 
 
+def test_each_vehicle_type_travels_with_its_own_time_limits():
+    from libs.lot_plan_adapter import _time_limits
+    on = RebalanceConfig(rebalance_by_time=RebalanceByTimeConfig(enabled=True))
+
+    def wire(time_max, unit=TimeUnit.MINUTE, lot=None, rebalance=on):
+        route = VehicleRouteConfig(time_max=time_max, time_unit=unit) if time_max is not None else None
+        limits = _time_limits(route, lot or _lot_db(), LotConfig(rebalance=rebalance))
+        return limits.model_dump(exclude_none=True) if limits else None
+
+    assert wire(360) == {"max_minutes": 360} and wire(5, TimeUnit.HOUR) == {"max_minutes": 300}
+    assert wire(None) == {"max_minutes": 420}  # the default, not the strictest of the other types
+    assert wire(360, lot=_lot_db(route_time_max=420)) is None  # the Duration card is for every vehicle
+    assert wire(360, rebalance=RebalanceConfig(rebalance_by_time=RebalanceByTimeConfig(enabled=False))) is None
+    assert wire(360, rebalance=None) is None
+
+
 def test_duration_card_still_beats_per_vehicle_time():
     from libs.lot_plan_adapter import vehicle_time_bounds
     links = [_link(1, "Camioneta", 15, 360)]
     lot_config = LotConfig()
     rebalance = build_plan_rebalance(lot_config, _lot_db(route_time_max=420), vehicle_time_bounds(links, lot_config))
     assert rebalance.max_time_minutes_per_route == 420
+
+
+def test_driving_only_basis_reaches_the_engine_and_the_workday_default_is_not_sent():
+    def rebalance_for(basis):
+        lot_config = LotConfig(
+            rebalance=RebalanceConfig(
+                rebalance_by_time=RebalanceByTimeConfig(enabled=True, max_time_minutes_per_route=300, time_limit_basis=basis)
+            ),
+            vehicles=_fleet_defaults(),
+        )
+        return build_plan_rebalance(lot_config, _lot_db())
+
+    assert rebalance_for("driving").time_limit_basis == "driving"
+    assert rebalance_for("driving").max_time_minutes_per_route == 300
+    for basis in ("workday", None):
+        assert rebalance_for(basis).time_limit_basis is None
+        assert "time_limit_basis" not in rebalance_for(basis).model_dump(exclude_none=True)

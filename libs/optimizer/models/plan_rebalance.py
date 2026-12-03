@@ -26,6 +26,9 @@ class PlanRebalance(BaseModel):
 
     min_time_minutes_per_route: float = 60.0
     max_time_minutes_per_route: float = 420.0
+    # "driving": the Duration rule measures driving alone. Unset = the whole workday; omitted on the wire, so an
+    # engine that predates the field keeps working.
+    time_limit_basis: Optional[str] = None
     # Optional. Omit on the wire when unset (plan_to_wire exclude_none).
     min_distance_km_per_route: Optional[float] = None
     max_distance_km_per_route: Optional[float] = None

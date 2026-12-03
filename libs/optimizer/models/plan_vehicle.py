@@ -8,6 +8,10 @@ class DistanceLimits(BaseModel):
     min_km: int | None = None
     max_km: int | None = None
 
+class TimeLimits(BaseModel):
+    min_minutes: float | None = None
+    max_minutes: float | None = None
+
 class MeasuredQuantity(BaseModel):
     value: float
     unit: str
@@ -22,6 +26,8 @@ class PlanVehicle(BaseModel):
     quantity: int
     deliveries_qty: DeliveriesQuantity | None = None
     distance_limits: DistanceLimits | None = None
+    # This type's own limits for the Duration rule; they override rebalance.min/max_time_minutes_per_route.
+    time_limits: TimeLimits | None = None
     max_volume: MeasuredQuantity | None = None
     max_weight: MeasuredQuantity | None = None
     consumption: VehicleConsumption | None = None

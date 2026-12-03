@@ -17,6 +17,7 @@ from .plan_settings import Preprocessing as PlanSettingsPreprocessing
 from .plan_vehicle import DeliveriesQuantity as PlanVehicleQuantity
 from .plan_vehicle import DistanceLimits as PlanVehicleDistance
 from .plan_vehicle import PlanVehicle
+from .plan_vehicle import TimeLimits as PlanVehicleTime
 from .result_route import ResultRoute
 from .route_status import RouteStatus
 from .result_set import ResultSet

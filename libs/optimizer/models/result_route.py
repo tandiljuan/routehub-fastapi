@@ -18,6 +18,12 @@ class ResultRoute(BaseModel):
         default=None,
         validation_alias=AliasChoices("duration_sec", "total_duration_sec"),
     )
+    # Seconds of `duration_sec` spent serving stops; the rest is driving. Absent on results from an engine
+    # that did not report it, and then the split is simply not shown.
+    service_sec: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices("service_sec", "total_service_sec"),
+    )
     total_packages: int | None = None
     load_percentage: float | None = None
     route_volume_cm3: float | None = None

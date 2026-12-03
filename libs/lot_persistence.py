@@ -443,6 +443,8 @@ def _route_data_from_optimizer(
         data["total_distance_km"] = route.distance_km
     if route.duration_sec is not None:
         data["total_duration_sec"] = route.duration_sec
+    if getattr(route, "service_sec", None) is not None:
+        data["total_service_sec"] = route.service_sec
     if package_to_delivery is not None:
         waypoints = _optimized_waypoints_payload(route, package_to_delivery)
         if waypoints:

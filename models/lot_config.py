@@ -89,6 +89,8 @@ class RebalanceByTimeConfig(SQLModel):
     enabled: bool = True
     min_time_minutes_per_route: float | None = None
     max_time_minutes_per_route: float | None = None
+    # What the rule measures: "workday" (driving + time at the stops, the default) or "driving" (driving alone).
+    time_limit_basis: Literal["workday", "driving"] | None = None
 
 class RebalanceByDistanceConfig(SQLModel):
     enabled: bool = True

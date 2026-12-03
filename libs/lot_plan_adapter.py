@@ -57,6 +57,7 @@ from libs.optimizer.models.plan_vehicle import (
     DistanceLimits,
     MeasuredQuantity,
     PlanVehicle,
+    TimeLimits,
     VehicleConsumption,
 )
 
@@ -162,6 +163,7 @@ def build_plan_vehicle(
         quantity=fleet_link.quantity,
         deliveries_qty=_deliveries_qty(route, lot_db, fallback_stops_min, fallback_stops_max),
         distance_limits=_distance_limits(route, lot_db),
+        time_limits=_time_limits(route, lot_db, lot_config),
         max_volume=_max_volume(capacity, vehicle),
         max_weight=_max_weight(capacity, vehicle),
         consumption=_consumption(vehicle),
@@ -213,9 +215,10 @@ def _first_bound(*values) -> float | None:
 def vehicle_time_bounds(fleet_links, lot_config: LotConfig) -> tuple[float | None, float | None]:
     """Time limits set per vehicle (the run's per-vehicle override, else that fleet's own profile).
 
-    The engine takes ONE time window for every route (rebalance.min/max_time_minutes_per_route),
-    so a mixed fleet sends the strictest one: the lowest max (no vehicle goes over its own cap)
-    and the lowest min (no vehicle is forced to work longer than its own floor).
+    Each type travels with its own (vehicles[].time_limits, see _time_limits) and that is what its routes
+    follow. The plan-wide window (rebalance.min/max_time_minutes_per_route) is the fallback for an engine
+    that does not read them, so it stays the strictest one: the lowest max (no vehicle goes over its own
+    cap) and the lowest min (no vehicle is forced to work longer than its own floor).
     """
     mins: list[float] = []
     maxs: list[float] = []
@@ -274,6 +277,8 @@ def build_plan_rebalance(lot_config: LotConfig, lot_db=None, vehicle_time=None) 
                 overrides.update(branch_fields)
         fields.update(overrides)
         fields["max_volume_capacity_ratio_total"] = PlanRebalance().max_volume_capacity_ratio_total
+        if fields.get("time_limit_basis") != "driving":
+            fields["time_limit_basis"] = None
 
     lot_min, lot_max = _lot_time_bounds(lot_db)
     fleet_min, fleet_max = _fleet_time_bounds(lot_config)
@@ -682,6 +687,26 @@ def _distance_limits(route, lot_db):
     if dmax is not None:
         dmax = int(round(dmax))
     return DistanceLimits(min_km=dmin, max_km=dmax) if (dmin is not None or dmax is not None) else None
+
+
+def _time_limits(route, lot_db, lot_config: LotConfig) -> TimeLimits | None:
+    """This vehicle type's own limits for the Duration rule, in minutes; None with the rule off.
+
+    The Duration card's limits for the run (lot or time branch) are for every vehicle: then the plan-wide
+    window says it all and the vehicle's own does not travel. A type without a max of its own gets the
+    default one, not the strictest of the others."""
+    branch = lot_config.rebalance.rebalance_by_time if lot_config.rebalance is not None else None
+    if not _flag(branch):
+        return None
+    lot_min, lot_max = _lot_time_bounds(lot_db)
+    unit = (route.time_unit if route is not None else None) or TimeUnit.MINUTE
+    tmin = tmax = None
+    if lot_min is None and branch.min_time_minutes_per_route is None and route is not None and route.time_min is not None:
+        tmin = _to_minutes(route.time_min, unit)
+    if lot_max is None and branch.max_time_minutes_per_route is None:
+        own = _to_minutes(route.time_max, unit) if route is not None and route.time_max else None
+        tmax = own if own is not None else PlanRebalance().max_time_minutes_per_route
+    return TimeLimits(min_minutes=tmin, max_minutes=tmax) if (tmin is not None or tmax is not None) else None
 
 
 def _lot_time_bounds(lot_db) -> tuple[float | None, float | None]:
