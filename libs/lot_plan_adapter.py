@@ -10,7 +10,7 @@ Precedence per vehicle field: overrides > defaults > fleet.run_profile > route_l
 > POST /plan fallback stops.
 
 Duration rebalance bounds: lot route_time_* (Duration card) > rebalance_by_time
-min/max > fleet vehicles.defaults.route > PlanRebalance 60/420. 0 is a valid min.
+min/max > fleet vehicles.defaults.route > PlanRebalance 0/420. 0 is a valid min.
 A stale time-branch 360 (6h fleet) must not replace lot 0/60.
 
 Distance rebalance bounds: lot route_length_* (km) > rebalance_by_distance
@@ -48,7 +48,7 @@ from models.lot_config import (
     as_utc,
 )
 from libs.optimizer.models.plan_clustering import PlanClustering
-from libs.plan_engine_defaults import coerce_bool
+from libs.plan_engine_defaults import coerce_bool, engine_routing_defaults
 from libs.optimizer.models.plan_rebalance import PlanRebalance
 from libs.optimizer.models.plan_routing import PlanRouting
 from libs.optimizer.models.plan_settings import PlanSettings
@@ -269,7 +269,7 @@ def build_plan_rebalance(lot_config: LotConfig, lot_db=None, vehicle_time=None) 
             if branch is not None:
                 branch_fields = branch.model_dump(exclude_none=True, exclude={"enabled"})
                 branch_fields.pop("max_volume_capacity_ratio_total", None)
-                # Minutes are applied below (lot > branch > fleet > 60/420).
+                # Minutes are applied below (lot > branch > fleet > 0/420).
                 # Dumping them here let a stale branch 360 beat Duration 0/60.
                 if branch is time_branch:
                     branch_fields.pop("min_time_minutes_per_route", None)
@@ -567,7 +567,9 @@ def vehicle_clock(lot_config: LotConfig | None, vehicle, *, wire_type: str | Non
     """The clock a catalog vehicle drives with in this plan, as optimizer fields (only what was configured):
     service_time_min, avg_speed_kph, use_graph_travel_time and allow_uturns from lot vehicles.defaults/overrides
     routing or, failing that, from the catalog vehicle (its own speed, minutes per stop and U-turn rule).
-    Absent keys inherit the plan / engine default."""
+    Absent keys inherit the plan / engine default. A speed of its own only travels when the vehicle drives at a fixed
+    speed: with travel times by road type the engine times the route by its streets but would still share the stops
+    out by that speed."""
     catalog_id = str(getattr(vehicle, "id", "") or "")
     catalog_name = getattr(vehicle, "name", None) or catalog_id
     cfg = _resolve_vehicle_config(lot_config or LotConfig(), catalog_id, wire_type=wire_type, catalog_name=catalog_name)
@@ -577,7 +579,18 @@ def vehicle_clock(lot_config: LotConfig | None, vehicle, *, wire_type: str | Non
             clock.pop(key, None)
             if getattr(vehicle, key, None) is not None:
                 clock[key] = getattr(vehicle, key)
+    if clock.get("use_graph_travel_time", _plan_times_by_road_type(lot_config)):
+        clock.pop("avg_speed_kph", None)
     return clock
+
+
+def _plan_times_by_road_type(lot_config: LotConfig | None) -> bool:
+    """The plan's clock as the optimizer resolves it: the lot's, the deploy's routing defaults, its own default (on)."""
+    routing = getattr(lot_config, "routing", None)
+    value = getattr(routing, "use_graph_travel_time", None)
+    if value is None:
+        value = engine_routing_defaults().get("use_graph_travel_time")
+    return True if value is None else coerce_bool(value)
 
 
 def _resolve_vehicle_config(
@@ -695,16 +708,17 @@ def _time_limits(route, lot_db, lot_config: LotConfig) -> TimeLimits | None:
     """This vehicle type's own limits for the Duration rule, in minutes; None with the rule off.
 
     The Duration card's limits for the run (lot or time branch) are for every vehicle: then the plan-wide
-    window says it all and the vehicle's own does not travel. A type without a max of its own gets the
-    default one, not the strictest of the others."""
+    window says it all and the vehicle's own does not travel. A type without a min or a max of its own gets
+    the default one, not the strictest of the others."""
     branch = lot_config.rebalance.rebalance_by_time if lot_config.rebalance is not None else None
     if not _flag(branch):
         return None
     lot_min, lot_max = _lot_time_bounds(lot_db)
     unit = (route.time_unit if route is not None else None) or TimeUnit.MINUTE
     tmin = tmax = None
-    if lot_min is None and branch.min_time_minutes_per_route is None and route is not None and route.time_min is not None:
-        tmin = _to_minutes(route.time_min, unit)
+    if lot_min is None and branch.min_time_minutes_per_route is None:
+        own = _to_minutes(route.time_min, unit) if route is not None and route.time_min is not None else None
+        tmin = own if own is not None else PlanRebalance().min_time_minutes_per_route
     if lot_max is None and branch.max_time_minutes_per_route is None:
         own = _to_minutes(route.time_max, unit) if route is not None and route.time_max else None
         tmax = own if own is not None else PlanRebalance().max_time_minutes_per_route

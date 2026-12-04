@@ -24,7 +24,8 @@ class PlanRebalance(BaseModel):
     min_weight_capacity_ratio_vehicle: float = 0.0
     max_weight_capacity_ratio_vehicle: float = 0.95
 
-    min_time_minutes_per_route: float = 60.0
+    # No minimum unless someone sets one: the planner shows 0 for a vehicle without its own.
+    min_time_minutes_per_route: float = 0.0
     max_time_minutes_per_route: float = 420.0
     # "driving": the Duration rule measures driving alone. Unset = the whole workday; omitted on the wire, so an
     # engine that predates the field keeps working.

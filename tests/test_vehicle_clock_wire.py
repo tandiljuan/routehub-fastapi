@@ -86,7 +86,8 @@ class TestPlanVehicles(unittest.TestCase):
 
     def test_the_catalog_clock_is_inherited_and_the_plan_override_beats_it(self):
         catalog = _link(name="Bici", vid=7, category=VehicleCategoryType.BICYCLE, avg_speed_kph=10.0, service_time_min=0.5)
-        [bike] = build_plan_vehicles([catalog], _lot_stub(), LotConfig())
+        fixed = config_to_lot_config({"routing": {"use_graph_travel_time": False}})
+        [bike] = build_plan_vehicles([catalog], _lot_stub(), fixed)
         wire = bike.model_dump(exclude_none=True)
         self.assertEqual((wire["avg_speed_kph"], wire["service_time_min"]), (10.0, 0.5))
         self.assertNotIn("use_graph_travel_time", wire)
@@ -94,6 +95,24 @@ class TestPlanVehicles(unittest.TestCase):
         wire = bike.model_dump(exclude_none=True)
         self.assertEqual((wire["avg_speed_kph"], wire["service_time_min"]), (9.6, 0.25))  # the plan's override wins
         self.assertEqual(VehicleCreate(name="x", avg_speed_kph=10, service_time_min=0.5).avg_speed_kph, 10)
+
+    def test_a_speed_of_its_own_only_travels_at_a_fixed_speed(self):
+        catalog = _link(name="Van", vid=7, avg_speed_kph=22.0, service_time_min=0.5)
+
+        def speed(config):
+            [van] = build_plan_vehicles([catalog], _lot_stub(), config_to_lot_config(config) if config else LotConfig())
+            self.assertEqual(van.service_time_min, 0.5)  # the minutes per stop always count
+            return van.avg_speed_kph
+
+        def own(clock, plan):
+            return {"routing": {"use_graph_travel_time": plan}, "vehicles": {"overrides": [{"vehicle_id": "7", "routing": clock}]}}
+
+        self.assertIsNone(speed(None))  # the optimizer's default is by road type
+        self.assertIsNone(speed({"routing": {"use_graph_travel_time": True}}))
+        self.assertEqual(speed({"routing": {"use_graph_travel_time": False}}), 22.0)
+        self.assertIsNone(speed(own({"avg_speed_kph": 30}, True)))
+        self.assertEqual(speed(own({"use_graph_travel_time": False}, True)), 22.0)
+        self.assertIsNone(speed(own({"use_graph_travel_time": True}, False)))
 
     def test_without_config_the_catalog_rule_still_travels_and_nothing_else(self):
         [van] = build_plan_vehicles([_link(name="Van", vid=1, allow_uturns=False)], _lot_stub(), LotConfig())

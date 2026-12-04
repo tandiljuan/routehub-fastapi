@@ -1,4 +1,4 @@
-"""Duration card 0/60 must beat fleet catalog, stale time-branch, and PlanRebalance 60/420."""
+"""Duration card 0/60 must beat fleet catalog, stale time-branch, and PlanRebalance 0/420."""
 
 from types import SimpleNamespace
 
@@ -132,11 +132,13 @@ def test_each_vehicle_type_travels_with_its_own_time_limits():
         limits = _time_limits(route, lot or _lot_db(), LotConfig(rebalance=rebalance))
         return limits.model_dump(exclude_none=True) if limits else None
 
-    assert wire(360) == {"max_minutes": 360} and wire(5, TimeUnit.HOUR) == {"max_minutes": 300}
-    assert wire(None) == {"max_minutes": 420}  # the default, not the strictest of the other types
-    assert wire(360, lot=_lot_db(route_time_max=420)) is None  # the Duration card is for every vehicle
+    assert wire(360) == {"min_minutes": 0, "max_minutes": 360} and wire(5, TimeUnit.HOUR)["max_minutes"] == 300
+    assert wire(None) == {"min_minutes": 0, "max_minutes": 420}  # the defaults, not the strictest of the other types
+    assert wire(360, lot=_lot_db(route_time_max=420)) == {"min_minutes": 0}  # the Duration card is for every vehicle
     assert wire(360, rebalance=RebalanceConfig(rebalance_by_time=RebalanceByTimeConfig(enabled=False))) is None
     assert wire(360, rebalance=None) is None
+    own = _time_limits(VehicleRouteConfig(time_min=2, time_unit=TimeUnit.HOUR), _lot_db(), LotConfig(rebalance=on))
+    assert (own.min_minutes, own.max_minutes) == (120, 420)
 
 
 def test_duration_card_still_beats_per_vehicle_time():
