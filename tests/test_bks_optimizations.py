@@ -91,7 +91,7 @@ class _BksCase(_LotPlanCase):
         patches = [patch.object(bks_route.bks, "client", lambda: self.fake),
                    patch.object(bks_route, "_request",
                                 lambda db, lot, keep=False: ({"addresses": [], "vehicles": [{"type": "van"}]}, self.digest)),
-                   patch.object(bks_route, "build_wire_type_to_vehicle_id_map", lambda links: {"van": 1})]  # the fleet
+                   patch("libs.lot_persistence.build_wire_type_to_vehicle_id_map", lambda links: {"van": 1})]  # the fleet
         for p in patches:
             p.start()
             self.addCleanup(p.stop)

@@ -28,8 +28,9 @@ from libs.lot_persistence import (
     load_delivery_lot_for_plan,
     load_delivery_plan_detail,
     persist_processing_plan_routes,
+    vehicle_ids_by_wire_type as _vehicle_ids,
 )
-from libs.lot_plan_adapter import _FleetLinkStub, _stub_vehicle, build_wire_type_to_vehicle_id_map
+from libs.lot_plan_adapter import _FleetLinkStub, _stub_vehicle
 from libs.package_wire import build_package_id_to_delivery_id_map
 from libs.plan_wire import wire_request
 from libs.tenant.context import CompanyDep, assert_company_match
@@ -38,7 +39,6 @@ from models.database import Session as DbSession
 from models.delivery_plan import DeliveryPlan
 from models.enum import DeliveryLotState
 from models.lot_config import LotConfig
-from models.vehicle import Vehicle
 from routes.delivery_lots import _dump_plan_or_500, build_lot_plan_context
 
 logger = logging.getLogger(__name__)
@@ -150,26 +150,6 @@ def _current_plan(lot_db) -> DeliveryPlan | None:
         return None
     plan_db = lot_db.plans[-1]
     return plan_db if plan_db.paths else None
-
-
-def _vehicle_ids(db, lot_db) -> dict[str, int]:
-    """Wire vehicle type → catalog vehicle id. From the lot's fleet; when the run-only fleet is gone, from the
-    vehicles the latest plan's routes used (the type as the engine echoed it) and the company's catalog (the
-    request names vehicles by catalog name or id)."""
-    if lot_db.fleet is not None:
-        return build_wire_type_to_vehicle_id_map(lot_db.fleet.vehicles)
-    mapping: dict[str, int] = {}
-    for path in (lot_db.plans[-1].paths if lot_db.plans else []):
-        typed = (path.route_data or {}).get("vehicle_type")
-        if typed and path.vehicle_id is not None:
-            mapping.setdefault(str(typed), int(path.vehicle_id))
-            mapping.setdefault(str(typed).lower(), int(path.vehicle_id))
-    for vehicle in db.exec(select(Vehicle).where(Vehicle.company_id == lot_db.company_id)).all():
-        mapping.setdefault(str(vehicle.id), int(vehicle.id))
-        if vehicle.name:
-            mapping.setdefault(vehicle.name, int(vehicle.id))
-            mapping.setdefault(vehicle.name.lower(), int(vehicle.id))
-    return mapping
 
 
 def baseline_routes(plan_db: DeliveryPlan, vehicle_types: list[str]) -> list[dict]:

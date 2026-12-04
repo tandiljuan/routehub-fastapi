@@ -36,6 +36,7 @@ from libs.lot_persistence import (
     serialize_lot_created,
     serialize_plan_poll,
     stored_plan_error,
+    vehicle_ids_by_wire_type,
 )
 from models.database import Session as DbSession
 from models.enum import DeliveryLotState
@@ -49,7 +50,6 @@ from models.delivery_lot import (
 from models.lot_config import LotConfig, merge_lot_config
 from libs.lot_plan_adapter import (
     LotPlanConfigError,
-    build_wire_type_to_vehicle_id_map,
     vehicle_clock,
     vehicle_profile,
 )
@@ -277,7 +277,7 @@ def build_lot_plan_context(db, lot_db, fleet_links=None):
     (a lot whose run-only fleet is gone). Raises 422 when the lot cannot be planned (no vehicles, no deliveries,
     stop limits, invalid configuration)."""
     if fleet_links is None:
-        fleet_links = lot_db.fleet.vehicles
+        fleet_links = lot_db.fleet.vehicles if lot_db.fleet is not None else []
     v_sum = 0
     for link in fleet_links:
         v_sum += link.quantity
@@ -462,7 +462,12 @@ def delivery_lots_id_plan_get(
             fetch_lot_delivery_rows(db, lot_db.id)
         )
         lot_with_fleet = load_delivery_lot_for_plan(db, lot_db.id)
-        wire_vehicle_map = build_wire_type_to_vehicle_id_map(lot_with_fleet.fleet.vehicles)
+        # The run-only fleet may be gone by now (deleted while the engine was planning):
+        # the routes are still good, so they are stored with the vehicles the catalog knows.
+        fleet_gone = lot_with_fleet.fleet is None
+        if fleet_gone:
+            logger.warning("lot.plan.fleet_gone company=%s lot=%s", company_id, id)
+        wire_vehicle_map = vehicle_ids_by_wire_type(db, lot_with_fleet)
         t0 = time.perf_counter()
         try:
             persist_processing_plan_routes(
@@ -473,6 +478,7 @@ def delivery_lots_id_plan_get(
                 result=plan_result,
                 package_to_delivery=package_map,
                 wire_type_to_vehicle=wire_vehicle_map,
+                allow_unknown_vehicles=fleet_gone,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -4,7 +4,7 @@ from sqlalchemy import delete, func, insert
 from sqlalchemy.orm import selectinload
 from sqlmodel import Session, select
 
-from libs.lot_plan_adapter import resolve_vehicle_id
+from libs.lot_plan_adapter import build_wire_type_to_vehicle_id_map, resolve_vehicle_id
 from libs.package_wire import resolve_delivery_id
 from models.enum import DeliveryLotState
 from models.delivery import Delivery
@@ -12,6 +12,7 @@ from models.delivery_lot import DeliveryLot, DeliveryLotDelivery, DeliveryLotDri
 from models.delivery_plan import CONSTRAINT_WARNINGS_KEY, PLAN_ERROR_KEY, DeliveryPath, DeliveryPathDelivery, DeliveryPlan
 from models.driver import Driver
 from models.fleet import Fleet, FleetVehicle
+from models.vehicle import Vehicle
 
 
 def _int_ids(raw_ids: list[str]) -> list[int]:
@@ -581,6 +582,26 @@ def _totals_data_from_result(result) -> dict | None:
     return data or None
 
 
+def vehicle_ids_by_wire_type(db: Session, lot_db: DeliveryLot) -> dict[str, int]:
+    """Wire vehicle type → catalog vehicle id. From the lot's fleet; when the run-only fleet is gone, from the
+    vehicles the latest plan's routes used (the type as the engine echoed it) and the company's catalog (the
+    request names vehicles by catalog name or id)."""
+    if lot_db.fleet is not None:
+        return build_wire_type_to_vehicle_id_map(lot_db.fleet.vehicles)
+    mapping: dict[str, int] = {}
+    for path in (lot_db.plans[-1].paths if lot_db.plans else []):
+        typed = (path.route_data or {}).get("vehicle_type")
+        if typed and path.vehicle_id is not None:
+            mapping.setdefault(str(typed), int(path.vehicle_id))
+            mapping.setdefault(str(typed).lower(), int(path.vehicle_id))
+    for vehicle in db.exec(select(Vehicle).where(Vehicle.company_id == lot_db.company_id)).all():
+        mapping.setdefault(str(vehicle.id), int(vehicle.id))
+        if vehicle.name:
+            mapping.setdefault(vehicle.name, int(vehicle.id))
+            mapping.setdefault(vehicle.name.lower(), int(vehicle.id))
+    return mapping
+
+
 def persist_processing_plan_routes(
     db: Session,
     plan_db: DeliveryPlan,
@@ -591,8 +612,12 @@ def persist_processing_plan_routes(
     totals=None,
     package_to_delivery: dict[str, int],
     wire_type_to_vehicle: dict[str, int],
+    allow_unknown_vehicles: bool = False,
 ) -> None:
-    """Replace plan paths from a completed optimizer result (called on GET /plan once complete)."""
+    """Replace plan paths from a completed optimizer result (called on GET /plan once complete).
+
+    ``allow_unknown_vehicles`` stores a route whose type is not in the map without a catalog vehicle (its
+    route_data keeps the type) instead of raising: for a lot whose fleet was deleted while it was planned."""
     clear_plan_paths(db, plan_db.id)
 
     totals_data = (
@@ -604,13 +629,19 @@ def persist_processing_plan_routes(
         plan_db.totals_data = totals_data
         db.add(plan_db)
 
+    def vehicle_id(vehicle_type: str | None) -> int | None:
+        if allow_unknown_vehicles:
+            typed = vehicle_type or ""
+            return wire_type_to_vehicle.get(typed, wire_type_to_vehicle.get(typed.lower()))
+        return resolve_vehicle_id(wire_type_to_vehicle, vehicle_type)
+
     paths: list[DeliveryPath] = []
     for route_index, route in enumerate(routes):
         paths.append(
             DeliveryPath(
                 delivery_plan_id=plan_db.id,
                 milestone_id=milestone_id,
-                vehicle_id=resolve_vehicle_id(wire_type_to_vehicle, route.vehicle_type),
+                vehicle_id=vehicle_id(route.vehicle_type),
                 route_data=_route_data_from_optimizer(
                     route,
                     route_index,
