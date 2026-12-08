@@ -23,6 +23,9 @@ class VehicleRouteConfig(SQLModel):
     time_min: float | None = None
     time_max: float | None = None
     time_unit: TimeUnit | None = None
+    # Saved fleets only: what time_max measures ("workday" = driving + time at the stops, "driving" = driving alone).
+    # The web applies it to the plan when the fleet is picked; a run's own rule is rebalance.time.time_limit_basis.
+    time_basis: Literal["workday", "driving"] | None = None
 
 class VehicleBehaviorConfig(SQLModel):
     priority: int | None = None
