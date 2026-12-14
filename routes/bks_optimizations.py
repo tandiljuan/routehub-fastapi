@@ -324,6 +324,55 @@ def bks_optimizations_solution(id: int, optimization_id: str, solution_id: str, 
         raise _upstream_error(exc) from exc
 
 
+@router.get("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/routes",
+            summary="One solution's routes, without applying it")
+def bks_optimizations_solution_routes(id: int, optimization_id: str, solution_id: str, db: DbSession,
+                                      company_id: CompanyDep):
+    """The solution's routes in the engine's format (stops in order, drawn line, km and duration per route), so the
+    web can show or export it side by side with the lot's plan. Read-only: the lot and its plans stay as they are."""
+    client = _client()
+    _record(db, _lot(db, id, company_id), optimization_id)
+    try:
+        return client.routes(company_id, optimization_id, solution_id).model_dump(exclude_none=True)
+    except BksOptimizerError as exc:
+        raise _upstream_error(exc) from exc
+
+
+@router.get("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/plan",
+            summary="One solution as a plan (like GET /plan), without applying it", response_model=None)
+def bks_optimizations_solution_plan(id: int, optimization_id: str, solution_id: str, db: DbSession,
+                                    company_id: CompanyDep):
+    """The solution shaped like the lot's plan — deliveries, addresses, arrival times — so the web exports it (PDF,
+    Excel, CSV, maps) like the plan on screen. It is built exactly as applying it would, inside a transaction that
+    is rolled back: nothing is stored, the lot and its plans stay as they are, and the service is not told it was
+    picked."""
+    client = _client()
+    lot_db = _lot(db, id, company_id)
+    _record(db, lot_db, optimization_id)
+    try:
+        result = client.routes(company_id, optimization_id, solution_id)
+    except BksOptimizerError as exc:
+        raise _upstream_error(exc) from exc
+    base_request = lot_db.plans[-1].request_data if lot_db.plans else None
+    plan_db = DeliveryPlan(delivery_lot_id=lot_db.id, optimizer_id=f"{optimization_id}:{solution_id}", origin="bks",
+                           request_data=base_request)
+    try:
+        db.add(plan_db)
+        db.flush()
+        persist_processing_plan_routes(
+            db, plan_db, lot_db.milestone.id, result.routes or [], result=result,
+            package_to_delivery=build_package_id_to_delivery_id_map(fetch_lot_delivery_rows(db, lot_db.id)),
+            wire_type_to_vehicle=_vehicle_ids(db, lot_db),
+        )
+        db.flush()
+        response = _dump_plan_or_500(load_delivery_plan_detail(db, plan_db.id))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        db.rollback()
+    return response
+
+
 @router.post("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/select",
              summary="Apply a solution to the lot", response_model=None)
 def bks_optimizations_select(id: int, optimization_id: str, solution_id: str, db: DbSession,

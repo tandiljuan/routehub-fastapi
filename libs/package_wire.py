@@ -101,13 +101,16 @@ def build_plan_address(
 
 def build_package_id_to_delivery_id_map(rows: list[tuple[int, str, Any]]) -> dict[str, int]:
     mapping: dict[str, int] = {}
+    # Delivery ids first, package ids after: the engine's stops carry package ids, so a package id that happens to
+    # equal another delivery's id ("1105902" in lot 385, 13/12) must point to its own delivery, not to that one.
+    # Before, whichever row came last won: 5 stops landed on the wrong delivery (one twice, the other dropped).
     for dlv_id, _, extra in rows:
-        dlv_id = int(dlv_id)
-        mapping[str(dlv_id)] = dlv_id
+        mapping[str(int(dlv_id))] = int(dlv_id)
+    for dlv_id, _, extra in rows:
         if isinstance(extra, dict):
             for pkg in extra.get("packages") or []:
                 if isinstance(pkg, dict) and pkg.get("package_id"):
-                    mapping[str(pkg["package_id"])] = dlv_id
+                    mapping[str(pkg["package_id"])] = int(dlv_id)
     return mapping
 
 def resolve_delivery_id(package_map: dict[str, int], package_id: str) -> int:

@@ -217,6 +217,75 @@ class TestSelect(_BksCase):
         self.assertEqual([p.origin for p in self.db.get(DeliveryLot, lot_id).plans], ["engine"])  # rolled back
 
 
+class TestSolutionRoutes(_BksCase):
+    def _routes(self, lot_id, company_id=1):
+        return bks_route.bks_optimizations_solution_routes(id=lot_id, optimization_id="bko_000000000001",
+                                                           solution_id="sol_3", db=self.db, company_id=company_id)
+
+    def test_reads_the_routes_without_touching_the_lot(self):
+        lot_id, _ = self._processed_lot()
+        self._post(lot_id)
+        out = self._routes(lot_id)
+        route, = out["routes"]
+        self.assertEqual((route["vehicle_type"], route["distance_km"], route["route_geometry"]),
+                         ("van", 9.5, [[-34.6, -58.4]]))
+        self.assertEqual([w["order"] for w in route["optimized_waypoints"]], [0, 1, 2])
+        self.assertIn(("routes", 1, "bko_000000000001", "sol_3"), self.fake.calls)
+        self.assertNotIn("select", [c[0] for c in self.fake.calls])
+        self.db.expire_all()
+        self.assertEqual([p.origin for p in self.db.get(DeliveryLot, lot_id).plans], ["engine"])
+
+    def test_only_through_a_lot_of_the_callers_workspace(self):
+        lot_id, _ = self._processed_lot()
+        self._post(lot_id)
+        with self.assertRaises(HTTPException) as e:
+            self._routes(lot_id, company_id=2)
+        self.assertEqual(e.exception.status_code, 404)
+
+    def test_upstream_errors_keep_their_meaning(self):
+        lot_id, _ = self._processed_lot()
+        self._post(lot_id)
+        self.fake.fail = ("routes", BksOptimizerError("gone", status=404, code="solution_not_found"))
+        with self.assertRaises(HTTPException) as e:
+            self._routes(lot_id)
+        self.assertEqual(e.exception.status_code, 404)
+
+
+class TestSolutionPlan(_BksCase):
+    def _plan(self, lot_id, company_id=1):
+        resp = bks_route.bks_optimizations_solution_plan(id=lot_id, optimization_id="bko_000000000001",
+                                                         solution_id="sol_3", db=self.db, company_id=company_id)
+        return resp.status_code, json.loads(resp.body)
+
+    def test_the_solution_comes_like_a_plan_and_nothing_is_stored(self):
+        lot_id, base_plan = self._processed_lot()
+        self._post(lot_id)
+        plans_before = len(self.db.exec(select(DeliveryPlan)).all())
+        paths_before = len(self.db.exec(select(DeliveryPath)).all())
+        status, plan = self._plan(lot_id)
+        self.assertEqual((status, plan["origin"]), (200, "bks"))
+        path, = plan["delivery_paths"]  # the same shape GET /plan answers
+        self.assertEqual(path["vehicle_type"], "van")
+        # Deliveries resolved from the package ids, in the solution's order, like an applied plan.
+        self.assertEqual([[str(d) for d in wp["delivery_ids"]] for wp in path["optimized_waypoints"]
+                          if wp.get("delivery_ids")], [["12"], ["11"]])
+        self.db.expire_all()
+        self.assertEqual(len(self.db.exec(select(DeliveryPlan)).all()), plans_before)
+        self.assertEqual(len(self.db.exec(select(DeliveryPath)).all()), paths_before)
+        lot = self.db.get(DeliveryLot, lot_id)
+        self.assertEqual((lot.plans[-1].id, lot.state), (base_plan, DeliveryLotState.PROCESSED))
+        self.assertNotIn("select", [c[0] for c in self.fake.calls])
+        row = self.db.get(BksOptimization, "bko_000000000001")
+        self.assertIsNone(row.selected_solution_id)
+
+    def test_only_through_a_lot_of_the_callers_workspace(self):
+        lot_id, _ = self._processed_lot()
+        self._post(lot_id)
+        with self.assertRaises(HTTPException) as e:
+            self._plan(lot_id, company_id=2)
+        self.assertEqual(e.exception.status_code, 404)
+
+
 class TestClient(unittest.TestCase):
     def test_headers_and_service_errors(self):
         seen = []
