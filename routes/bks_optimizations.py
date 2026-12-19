@@ -8,6 +8,11 @@ Picking a solution creates a new plan for the lot (origin "bks") with the soluti
 as an engine result; it becomes the lot's latest plan. The lot stays editable while an optimization runs: if the
 plan request built today differs from the one sent, the optimization is stale and its solutions cannot be picked.
 
+The service can be slow or gone (it runs on another machine, behind a tunnel), and that must not stop the rest of
+the API. So a route never waits for it with a pooled database connection in hand: it reads what it needs, returns
+the connection (``_release``) and then calls. And it waits in threads of its own (``_route``), not in the
+ones every other route shares.
+
 With BKS_OPTIMIZER_ENABLED=false (default) every route answers 404.
 """
 from __future__ import annotations
@@ -15,8 +20,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from functools import partial, wraps
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlmodel import select
@@ -51,6 +58,34 @@ BUSY = (DeliveryLotState.PROCESSING, DeliveryLotState.OPTIMIZING)
 # (-r1, -r2, …) until it names an optimization that does not exist yet or is still running.
 FINISHED = {"completed", "failed", "cancelled"}
 MAX_RERUNS = 100
+# Threads that may wait for the service at once, per process. Apart from main.THREADPOOL_LIMIT, which serves every
+# other route; writes have their own, so a client that insists on reading cannot hold back one that applies a
+# solution. Further requests queue without a thread or a database connection.
+READ_THREADS = anyio.CapacityLimiter(8)
+WRITE_THREADS = anyio.CapacityLimiter(3)
+# Giving a connection back never queues behind requests that are waiting for one.
+RELEASE_THREADS = anyio.CapacityLimiter(2)
+
+
+def _route(method: str, path: str, threads: anyio.CapacityLimiter, **options):
+    """``router.get``/``router.post`` for a sync route that waits for the service: it runs in ``threads``."""
+    def decorate(fn):
+        @wraps(fn)
+        async def run(**kwargs):
+            # The authorization already took a connection: give it back before queueing for a thread.
+            await anyio.to_thread.run_sync(_release, kwargs["db"], limiter=RELEASE_THREADS)
+            return await anyio.to_thread.run_sync(partial(fn, **kwargs), limiter=threads)
+        router.add_api_route(path, run, methods=[method], **options)
+        return fn
+    return decorate
+
+
+def _release(db) -> None:
+    """Return the session's connection to the pool. The session can be used again: it takes a connection on its next
+    query, and that transaction starts scoped to the same company (libs/rls.py keeps it in ``session.info``). Rows
+    read before are detached: take plain values from them first, and read again whatever is needed afterwards.
+    Anything not committed is dropped."""
+    db.close()
 
 
 class BksOptimizationCreate(BaseModel):
@@ -93,12 +128,11 @@ def _record(db, lot_db, optimization_id: str) -> BksOptimization:
     return row
 
 
-def _request(db, lot_db, keep: bool = False) -> tuple[dict, str]:
+def _request(db, lot_db) -> tuple[dict, str]:
     """The plan request of the lot's latest plan (engine wire format, as it was sent) and its hash.
 
     A plan from before requests were stored gets one built from the lot now: with the lot's fleet, or, when the
-    run-only fleet is gone, with the vehicles its routes used. ``keep`` stores that rebuilt request on the plan, so
-    the optimization and its later checks compare against the same request."""
+    run-only fleet is gone, with the vehicles its routes used."""
     latest = lot_db.plans[-1] if lot_db.plans else None
     if latest is not None and latest.request_data:
         payload = latest.request_data
@@ -106,11 +140,17 @@ def _request(db, lot_db, keep: bool = False) -> tuple[dict, str]:
         links = None if lot_db.fleet is not None else _fleet_from_routes(lot_db, latest)
         plan, _ = build_lot_plan_context(db, lot_db, links)
         payload = wire_request(plan)
-        if keep and latest is not None:
-            latest.request_data = payload
-            db.add(latest)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
     return payload, digest
+
+
+def _keep_request(db, plan_id: int, payload: dict) -> None:
+    """Store a rebuilt request on its plan, so the optimization and its later checks compare against the same one.
+    The caller commits."""
+    plan_db = db.get(DeliveryPlan, plan_id)
+    if plan_db is not None and not plan_db.request_data:
+        plan_db.request_data = payload
+        db.add(plan_db)
 
 
 def _fleet_from_routes(lot_db, plan_db: DeliveryPlan | None) -> list[_FleetLinkStub]:
@@ -179,14 +219,19 @@ def baseline_routes(plan_db: DeliveryPlan, vehicle_types: list[str]) -> list[dic
     return routes
 
 
-def _with_lot(item: dict, row: BksOptimization, stale: bool | None = None) -> dict:
-    out = dict(item, lot_id=row.delivery_lot_id, base_plan_id=row.base_plan_id, result_plan_id=row.result_plan_id)
+def _links(row: BksOptimization) -> dict:
+    """What RouteHub adds to the service's answer, as plain values: they outlive the session's connection."""
+    return {"lot_id": row.delivery_lot_id, "base_plan_id": row.base_plan_id, "result_plan_id": row.result_plan_id}
+
+
+def _with_lot(item: dict, links: dict, stale: bool | None = None) -> dict:
+    out = dict(item, **links)
     if stale is not None:
         out["stale"] = stale
     return out
 
 
-def _service_request(db, lot_db, body: BksOptimizationCreate, keep: bool = False):
+def _service_request(db, lot_db, body: BksOptimizationCreate):
     """The service's request for the lot (its plan request, the current plan as baseline, the caller's options),
     the lot's current plan and the request's hash. Raises 409/422 when the lot cannot be optimized now."""
     if lot_db.state in BUSY:
@@ -196,7 +241,7 @@ def _service_request(db, lot_db, body: BksOptimizationCreate, keep: bool = False
     if plan_db is None:
         raise HTTPException(status_code=409, detail={"code": "lot_not_planned",
                                                      "message": "The lot has no plan to improve; plan it first"})
-    payload, digest = _request(db, lot_db, keep=keep)
+    payload, digest = _request(db, lot_db)
     options = dict(body.options or {}, **({"label": body.label} if body.label else {}))
     ref = {"lot_id": str(lot_db.id), "plan_id": str(plan_db.id)}
     if lot_db.milestone is not None and lot_db.milestone.name:  # the service files the run under the lot's depot
@@ -210,6 +255,20 @@ def _service_request(db, lot_db, body: BksOptimizationCreate, keep: bool = False
     return request, plan_db, digest
 
 
+def _selectable(db, lot_id: int, company_id: int, optimization_id: str):
+    """The lot and the optimization's record, when its solutions can be applied to the lot as it is now (else 409)."""
+    lot_db = _lot(db, lot_id, company_id)
+    row = _record(db, lot_db, optimization_id)
+    if lot_db.state in BUSY:
+        raise HTTPException(status_code=409, detail={"code": "lot_busy",
+                                                     "message": "The lot is being planned; wait until it finishes"})
+    if _request(db, lot_db)[1] != row.context_hash:
+        raise HTTPException(status_code=409, detail={
+            "code": "lot_changed",
+            "message": "The lot changed after this optimization was requested; its solutions no longer apply"})
+    return lot_db, row
+
+
 def _blocking(detail) -> dict:
     """An HTTPException detail as the service's error body."""
     if isinstance(detail, dict) and detail.get("code"):
@@ -217,7 +276,8 @@ def _blocking(detail) -> dict:
     return {"code": "lot_not_optimizable", "message": str(detail), "details": None}
 
 
-@router.post("/{id}/bks-optimizations/preflight", summary="Check whether the lot's plan can be optimized (BKS)")
+@_route("POST", "/{id}/bks-optimizations/preflight", READ_THREADS,
+        summary="Check whether the lot's plan can be optimized (BKS)")
 def bks_optimizations_preflight(id: int, body: BksOptimizationCreate, db: DbSession, company_id: CompanyDep):
     """The same checks as starting one, without starting it. Always 200 for a lot of the caller: ``ok`` false with
     ``blocking`` (code, message) when the lot or the service would refuse it."""
@@ -225,6 +285,7 @@ def bks_optimizations_preflight(id: int, body: BksOptimizationCreate, db: DbSess
     lot_db = _lot(db, id, company_id)
     try:
         request, _, _ = _service_request(db, lot_db, body)
+        _release(db)
         return client.preflight(company_id, request)
     except HTTPException as exc:
         if exc.status_code >= 500:
@@ -237,109 +298,123 @@ def bks_optimizations_preflight(id: int, body: BksOptimizationCreate, db: DbSess
                                            "details": exc.details}]}
 
 
-@router.post("/{id}/bks-optimizations", status_code=202, summary="Optimize the lot's plan (BKS)")
+@_route("POST", "/{id}/bks-optimizations", WRITE_THREADS, status_code=202, summary="Optimize the lot's plan (BKS)")
 def bks_optimizations_post(id: int, body: BksOptimizationCreate, db: DbSession, company_id: CompanyDep):
     client = _client()
     lot_db = _lot(db, id, company_id)
-    request, plan_db, digest = _service_request(db, lot_db, body, keep=True)
+    request, plan_db, digest = _service_request(db, lot_db, body)
+    lot_id, plan_id = lot_db.id, plan_db.id
+    _release(db)
     options = request["options"]
-    base = "lot-{}-plan-{}-{}".format(lot_db.id, plan_db.id, hashlib.sha256(
+    base = "lot-{}-plan-{}-{}".format(lot_id, plan_id, hashlib.sha256(
         (digest + json.dumps(options, sort_keys=True)).encode()).hexdigest()[:24])
     try:
         for rerun in range(MAX_RERUNS):
             key = base if rerun == 0 else f"{base}-r{rerun}"
             accepted = client.submit(company_id, request, key)
-            known = db.get(BksOptimization, accepted["optimization_id"])
-            if known is None or client.get(company_id, accepted["optimization_id"]).get("status") not in FINISHED:
+            known = db.get(BksOptimization, accepted["optimization_id"]) is not None
+            _release(db)
+            if not known or client.get(company_id, accepted["optimization_id"]).get("status") not in FINISHED:
                 break
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
+    _keep_request(db, plan_id, request["request"])
     row = db.get(BksOptimization, accepted["optimization_id"])
     if row is None:
-        row = BksOptimization(optimization_id=accepted["optimization_id"], company_id=lot_db.company_id,
-                              delivery_lot_id=lot_db.id, base_plan_id=plan_db.id, context_hash=digest,
-                              label=body.label)
+        row = BksOptimization(optimization_id=accepted["optimization_id"], company_id=company_id,
+                              delivery_lot_id=lot_id, base_plan_id=plan_id, context_hash=digest, label=body.label)
         db.add(row)
     db.commit()  # the record, and the plan's rebuilt request
-    logger.info("lot.bks.queue company=%s lot=%s plan=%s optimization=%s", company_id, id, plan_db.id,
+    logger.info("lot.bks.queue company=%s lot=%s plan=%s optimization=%s", company_id, id, plan_id,
                 row.optimization_id)
-    return _with_lot(accepted, row)
+    return _with_lot(accepted, _links(row))
 
 
-@router.get("/{id}/bks-optimizations", summary="List the lot's BKS optimizations")
+@_route("GET", "/{id}/bks-optimizations", READ_THREADS, summary="List the lot's BKS optimizations")
 def bks_optimizations_list(id: int, db: DbSession, company_id: CompanyDep):
     client = _client()
     lot_db = _lot(db, id, company_id)
-    rows = {r.optimization_id: r for r in db.exec(
-        select(BksOptimization).where(BksOptimization.delivery_lot_id == lot_db.id)).all()}
+    lot_id = lot_db.id
+    links = {r.optimization_id: _links(r) for r in db.exec(
+        select(BksOptimization).where(BksOptimization.delivery_lot_id == lot_id)).all()}
+    _release(db)
     try:
-        items = client.list(company_id, lot_id=str(lot_db.id))
+        items = client.list(company_id, lot_id=str(lot_id))
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
-    return {"items": [_with_lot(i, rows[i["optimization_id"]]) for i in items if i["optimization_id"] in rows]}
+    return {"items": [_with_lot(i, links[i["optimization_id"]]) for i in items if i["optimization_id"] in links]}
 
 
-@router.get("/{id}/bks-optimizations/{optimization_id}", summary="Get a BKS optimization of the lot")
+@_route("GET", "/{id}/bks-optimizations/{optimization_id}", READ_THREADS, summary="Get a BKS optimization of the lot")
 def bks_optimizations_get(id: int, optimization_id: str, db: DbSession, company_id: CompanyDep):
     client = _client()
     lot_db = _lot(db, id, company_id)
     row = _record(db, lot_db, optimization_id)
+    links, stale = _links(row), _request(db, lot_db)[1] != row.context_hash
+    _release(db)
     try:
         item = client.get(company_id, optimization_id)
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
-    return _with_lot(item, row, stale=_request(db, lot_db)[1] != row.context_hash)
+    return _with_lot(item, links, stale=stale)
 
 
-@router.post("/{id}/bks-optimizations/{optimization_id}/cancel", summary="Cancel a BKS optimization")
+@_route("POST", "/{id}/bks-optimizations/{optimization_id}/cancel", WRITE_THREADS,
+        summary="Cancel a BKS optimization")
 def bks_optimizations_cancel(id: int, optimization_id: str, db: DbSession, company_id: CompanyDep):
     client = _client()
-    row = _record(db, _lot(db, id, company_id), optimization_id)
+    links = _links(_record(db, _lot(db, id, company_id), optimization_id))
+    _release(db)
     try:
-        return _with_lot(client.cancel(company_id, optimization_id), row)
+        return _with_lot(client.cancel(company_id, optimization_id), links)
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
 
 
-@router.get("/{id}/bks-optimizations/{optimization_id}/solutions", summary="The optimization's solution cards")
+@_route("GET", "/{id}/bks-optimizations/{optimization_id}/solutions", READ_THREADS,
+        summary="The optimization's solution cards")
 def bks_optimizations_solutions(id: int, optimization_id: str, request: Request, db: DbSession,
                                 company_id: CompanyDep):
     """Query parameters (valid, kind, sort, order, max, keep, …) are passed to the service as-is."""
     client = _client()
     _record(db, _lot(db, id, company_id), optimization_id)
+    _release(db)
     try:
         return client.solutions(company_id, optimization_id, dict(request.query_params))
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
 
 
-@router.get("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}", summary="One solution card")
+@_route("GET", "/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}", READ_THREADS,
+        summary="One solution card")
 def bks_optimizations_solution(id: int, optimization_id: str, solution_id: str, db: DbSession,
                                company_id: CompanyDep):
     client = _client()
     _record(db, _lot(db, id, company_id), optimization_id)
+    _release(db)
     try:
         return client.solution(company_id, optimization_id, solution_id)
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
 
 
-@router.get("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/routes",
-            summary="One solution's routes, without applying it")
+@_route("GET", "/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/routes", READ_THREADS,
+        summary="One solution's routes, without applying it")
 def bks_optimizations_solution_routes(id: int, optimization_id: str, solution_id: str, db: DbSession,
                                       company_id: CompanyDep):
     """The solution's routes in the engine's format (stops in order, drawn line, km and duration per route), so the
     web can show or export it side by side with the lot's plan. Read-only: the lot and its plans stay as they are."""
     client = _client()
     _record(db, _lot(db, id, company_id), optimization_id)
+    _release(db)
     try:
         return client.routes(company_id, optimization_id, solution_id).model_dump(exclude_none=True)
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
 
 
-@router.get("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/plan",
-            summary="One solution as a plan (like GET /plan), without applying it", response_model=None)
+@_route("GET", "/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/plan", READ_THREADS,
+        summary="One solution as a plan (like GET /plan), without applying it", response_model=None)
 def bks_optimizations_solution_plan(id: int, optimization_id: str, solution_id: str, db: DbSession,
                                     company_id: CompanyDep):
     """The solution shaped like the lot's plan — deliveries, addresses, arrival times — so the web exports it (PDF,
@@ -347,12 +422,13 @@ def bks_optimizations_solution_plan(id: int, optimization_id: str, solution_id: 
     is rolled back: nothing is stored, the lot and its plans stay as they are, and the service is not told it was
     picked."""
     client = _client()
-    lot_db = _lot(db, id, company_id)
-    _record(db, lot_db, optimization_id)
+    _record(db, _lot(db, id, company_id), optimization_id)
+    _release(db)
     try:
         result = client.routes(company_id, optimization_id, solution_id)
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
+    lot_db = _lot(db, id, company_id)
     base_request = lot_db.plans[-1].request_data if lot_db.plans else None
     plan_db = DeliveryPlan(delivery_lot_id=lot_db.id, optimizer_id=f"{optimization_id}:{solution_id}", origin="bks",
                            request_data=base_request)
@@ -373,25 +449,20 @@ def bks_optimizations_solution_plan(id: int, optimization_id: str, solution_id: 
     return response
 
 
-@router.post("/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/select",
-             summary="Apply a solution to the lot", response_model=None)
+@_route("POST", "/{id}/bks-optimizations/{optimization_id}/solutions/{solution_id}/select", WRITE_THREADS,
+        summary="Apply a solution to the lot", response_model=None)
 def bks_optimizations_select(id: int, optimization_id: str, solution_id: str, db: DbSession,
                              company_id: CompanyDep):
     """Creates a new plan for the lot (origin "bks") with the solution's routes and returns it like GET /plan."""
     client = _client()
-    lot_db = _lot(db, id, company_id)
-    row = _record(db, lot_db, optimization_id)
-    if lot_db.state in BUSY:
-        raise HTTPException(status_code=409, detail={"code": "lot_busy",
-                                                     "message": "The lot is being planned; wait until it finishes"})
-    if _request(db, lot_db)[1] != row.context_hash:
-        raise HTTPException(status_code=409, detail={
-            "code": "lot_changed",
-            "message": "The lot changed after this optimization was requested; its solutions no longer apply"})
+    _selectable(db, id, company_id, optimization_id)
+    _release(db)
     try:
         result = client.routes(company_id, optimization_id, solution_id)
     except BksOptimizerError as exc:
         raise _upstream_error(exc) from exc
+    # The lot may have changed while the routes came: what is stored goes by the lot as it is now.
+    lot_db, row = _selectable(db, id, company_id, optimization_id)
     base_request = lot_db.plans[-1].request_data if lot_db.plans else None
     # The applied solution answers the same request: it keeps it, so the lot can be optimized again from it.
     plan_db = DeliveryPlan(delivery_lot_id=lot_db.id, optimizer_id=f"{optimization_id}:{solution_id}", origin="bks",
@@ -404,6 +475,8 @@ def bks_optimizations_select(id: int, optimization_id: str, solution_id: str, db
             package_to_delivery=build_package_id_to_delivery_id_map(fetch_lot_delivery_rows(db, lot_db.id)),
             wire_type_to_vehicle=_vehicle_ids(db, lot_db),
         )
+        # The one call made with the transaction open: the plan is stored only if the service keeps the solution.
+        # WRITE_THREADS bounds how many connections this can hold.
         client.select(company_id, optimization_id, solution_id)
     except ValueError as exc:
         db.rollback()

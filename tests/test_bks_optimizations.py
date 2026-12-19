@@ -90,7 +90,7 @@ class _BksCase(_LotPlanCase):
         self.digest = "hash-1"
         patches = [patch.object(bks_route.bks, "client", lambda: self.fake),
                    patch.object(bks_route, "_request",
-                                lambda db, lot, keep=False: ({"addresses": [], "vehicles": [{"type": "van"}]}, self.digest)),
+                                lambda db, lot: ({"addresses": [], "vehicles": [{"type": "van"}]}, self.digest)),
                    patch("libs.lot_persistence.build_wire_type_to_vehicle_id_map", lambda links: {"van": 1})]  # the fleet
         for p in patches:
             p.start()
@@ -400,7 +400,7 @@ class TestOldLot(_BksCase):
                 patch.object(bks_route, "wire_request", return_value={"vehicles": [{"type": "Van"}]}):
             payload, digest = _original_request(self.db, lot)
             self.assertIsNone(lot.plans[-1].request_data)  # a read does not store it
-            _original_request(self.db, lot, keep=True)
+            bks_route._keep_request(self.db, lot.plans[-1].id, payload)
         self.assertEqual(sum(link.quantity for link in seen[0]), 3)
         self.db.commit()
         self.db.expire_all()

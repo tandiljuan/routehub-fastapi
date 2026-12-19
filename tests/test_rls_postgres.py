@@ -253,14 +253,8 @@ class TestAppRequestScoping(unittest.TestCase):
         )
 
 
-class TestScopeSurvivesCommit(unittest.TestCase):
-    """A route that commits and then reads again starts a new transaction, and the pool may hand it another
-    connection. That connection carries whatever the last request left in the GUC: '' when that request's
-    transaction rolled back (every read-only request), or another company's id when it committed. The scope has to
-    be set again on every transaction of the request, wherever it lands.
-
-    Seen in prod on POST /lots/{id}/bks-optimizations: 500, invalid input syntax for type integer: "".
-    """
+class _PooledAppCase(unittest.TestCase):
+    """The real app on a pool of two connections, which a test can leave as earlier requests would."""
 
     def setUp(self):
         import main
@@ -311,6 +305,16 @@ class TestScopeSurvivesCommit(unittest.TestCase):
         for conn in conns:
             conn.close()
 
+
+class TestScopeSurvivesCommit(_PooledAppCase):
+    """A route that commits and then reads again starts a new transaction, and the pool may hand it another
+    connection. That connection carries whatever the last request left in the GUC: '' when that request's
+    transaction rolled back (every read-only request), or another company's id when it committed. The scope has to
+    be set again on every transaction of the request, wherever it lands.
+
+    Seen in prod on POST /lots/{id}/bks-optimizations: 500, invalid input syntax for type integer: "".
+    """
+
     def test_a_rolled_back_scope_reads_as_an_empty_string(self):
         # The mechanism: not NULL (which the policy treats as "no rows") but '' — and ''::int is an error.
         from sqlalchemy.exc import DataError
@@ -351,6 +355,71 @@ class TestScopeSurvivesCommit(unittest.TestCase):
             self._leave_in_pool(leftover, leftover)
             with Session(self.engine) as session:
                 self.assertEqual(session.exec(select(Vehicle)).all(), [], leftover)
+
+
+class TestScopeSurvivesRelease(_PooledAppCase):
+    """The BKS routes give the connection back while they wait for the service and then read again: that second
+    transaction must be the request's company's, whatever the connection it lands on was left with."""
+
+    MIGRATION = os.path.join(os.path.dirname(MIGRATION), "20261111200000_bks_optimization.sql")
+
+    def setUp(self):
+        super().setUp()
+        import routes.bks_optimizations as bks_route
+        from unittest.mock import patch
+        from libs.optimizer.models import ResultSet
+
+        with open(self.MIGRATION) as fh:
+            migration_sql = fh.read()
+        raw = _state["owner"].raw_connection()
+        try:
+            cur = raw.cursor()
+            cur.execute(migration_sql)
+            cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON bks_optimization TO {APP_ROLE}")
+            for company in (1, 2):  # lot 1 is company 1's and lot 2 company 2's
+                ids = {"c": company}
+                cur.execute("INSERT INTO milestone (id, company_id, name, location) "
+                            "VALUES (%(c)s, %(c)s, 'depot', '-34.6,-58.4') ON CONFLICT DO NOTHING", ids)
+                cur.execute("INSERT INTO delivery_lot (id, company_id, milestone_id, state) "
+                            "VALUES (%(c)s, %(c)s, %(c)s, 'PROCESSED') ON CONFLICT DO NOTHING", ids)
+                cur.execute("INSERT INTO bks_optimization (optimization_id, company_id, delivery_lot_id, "
+                            "context_hash, created_at) VALUES ('bko_' || %(c)s, %(c)s, %(c)s, 'h', now()) "
+                            "ON CONFLICT DO NOTHING", ids)
+            raw.commit()
+        finally:
+            raw.close()
+
+        case = self
+
+        class Service:
+            """Answers after leaving every connection of the pool scoped as ``leftover`` says."""
+
+            leftover = 2
+            in_use = None
+
+            def routes(self, company_id, optimization_id, solution_id):
+                self.in_use = case.engine.pool.checkedout()
+                case._leave_in_pool(self.leftover, self.leftover)
+                return ResultSet.model_validate({"status": "completed", "routes": []})
+
+        self.service = Service()
+        patcher = patch.object(bks_route.bks, "client", lambda: self.service)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_read_after_the_wait_is_still_the_callers(self):
+        for leftover in (2, "rolled_back"):
+            with self.subTest(leftover):
+                self.service.leftover = leftover
+                r = self.client.get("/lots/1/bks-optimizations/bko_1/solutions/sol_1/plan", headers=self.headers)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(self.service.in_use, 0)
+
+    def test_another_companys_lot_is_not_found(self):
+        self._leave_in_pool(2, 2)
+        r = self.client.get("/lots/2/bks-optimizations/bko_2/solutions/sol_1/plan", headers=self.headers)
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertIsNone(self.service.in_use)  # refused before the service was asked
 
 
 if __name__ == "__main__":
