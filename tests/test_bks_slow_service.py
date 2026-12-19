@@ -23,13 +23,13 @@ from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, SQLModel, create_engine
 
 import main
+import models.database as database
 import routes.bks_optimizations as bks_route
 from libs.authorization.authorization import API_KEY_PREFIX, hash_api_key
 from libs.bks_optimizer import BksOptimizer
 from models.api_key import ApiKey
 from models.bks_optimization import BksOptimization
 from models.company import Company
-from models.database import get_session
 from models.delivery import Delivery
 from models.delivery_lot import DeliveryLot
 from models.delivery_plan import DeliveryPath, DeliveryPlan
@@ -106,12 +106,10 @@ class TestSlowService(unittest.TestCase):
                                    context_hash=digest))
             db.commit()
 
-        def session():
-            with Session(self.engine) as db:
-                yield db
-
-        main.app.dependency_overrides[get_session] = session
-        self.addCleanup(main.app.dependency_overrides.clear)
+        for name, value in (("engine", self.engine), ("SESSION_SLOTS", database._session_slots(POOL_SIZE))):
+            patcher = patch.object(database, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.service = SlowService()
         client = BksOptimizer("http://bks", "k", transport=httpx.MockTransport(self.service))
         patcher = patch.object(bks_route.bks, "client", lambda: client)

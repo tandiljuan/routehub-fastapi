@@ -18,7 +18,7 @@ from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
 from libs.tenant.context import CompanyDep, assert_company_match
-from models.database import Session as DbSession
+from models.database import Session as DbSession, give_back
 from models.smart_import_job import SmartImportJob
 
 logger = logging.getLogger(__name__)
@@ -250,6 +250,7 @@ async def smart_import_create(
             file.content_type or "application/octet-stream",
         )
     }
+    await give_back(db)  # the import takes minutes; the session is used again only to record the job
     try:
         async with httpx.AsyncClient(timeout=SMART_IMPORT_TIMEOUT) as client:
             res = await client.post(_upstream("/imports"), params=params, files=files)

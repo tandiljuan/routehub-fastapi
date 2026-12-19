@@ -1,6 +1,7 @@
 import logging
 import os
 from typing import Annotated
+import anyio
 from fastapi import Depends
 from sqlmodel import (
     SQLModel,
@@ -62,6 +63,27 @@ pool_kwargs = (
     }
 )
 
+POOL_CAPACITY = _int_env("RDBMS_POOL_SIZE", 10) + _int_env("RDBMS_MAX_OVERFLOW", 5)
+
+
+def _session_slots(pool_capacity: int) -> anyio.Semaphore:
+    """Requests that may have a session at once, per process: two thirds of the pool.
+
+    A request keeps its connection from the authorization to the end, and in between it goes back to the shared
+    threads twice (the handler, the response validation). With more requests than connections, the ones that wait
+    for a connection fill those threads and the ones that hold it never get one to finish: the API stops until the
+    pool's 30 s timeout answers 500. So a request waits for its turn here, with neither a thread nor a connection.
+
+    The rest of the pool is for the sessions that gave their turn back (``give_back``) and query again.
+    """
+    return anyio.Semaphore(max(1, pool_capacity * 2 // 3))
+
+
+SESSION_SLOTS = _session_slots(POOL_CAPACITY)
+_HAS_SLOT = "has_session_slot"
+# Giving a connection back never queues behind the requests that wait for one.
+_RELEASE_THREADS = anyio.CapacityLimiter(2)
+
 # Create the engine.
 # Set `echo=True` to display SQL queries in the console.
 engine = create_engine(
@@ -78,16 +100,35 @@ if IS_SQLITE:
 def get_engine():
     return engine
 
-def get_session():
-    with SQLModel_Session(engine) as session:
-        try:
-            yield session
-        finally:
-            # Drop the per-request company so a pooled connection/thread can't
-            # carry it into the next request (RLS defense-in-depth hygiene).
-            from libs.rls import clear_current_company
+async def give_back(session: SQLModel_Session) -> None:
+    """Return the request's connection and its turn, before a long wait for another service.
 
-            clear_current_company()
+    The session can be used again: it takes a connection on its next query, scoped to the same company (libs/rls.py
+    keeps it in ``session.info``). Rows read before are detached and anything not committed is dropped.
+    """
+    with anyio.CancelScope(shield=True):  # a client that hangs up must not leave the connection or the turn taken
+        try:
+            await anyio.to_thread.run_sync(session.close, limiter=_RELEASE_THREADS)
+        finally:
+            slots = session.info.pop(_HAS_SLOT, None)
+            if slots is not None:
+                slots.release()
+
+
+async def get_session():
+    slots = SESSION_SLOTS
+    await slots.acquire()
+    session = SQLModel_Session(engine)
+    session.info[_HAS_SLOT] = slots
+    try:
+        yield session
+    finally:
+        # Drop the per-request company so a pooled connection/thread can't
+        # carry it into the next request (RLS defense-in-depth hygiene).
+        from libs.rls import clear_current_company
+
+        clear_current_company()
+        await give_back(session)
 
 # Type alias for route definitions
 Session = Annotated[SQLModel_Session, Depends(get_session)]

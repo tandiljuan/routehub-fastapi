@@ -42,7 +42,7 @@ from libs.package_wire import build_package_id_to_delivery_id_map
 from libs.plan_wire import wire_request
 from libs.tenant.context import CompanyDep, assert_company_match
 from models.bks_optimization import BksOptimization
-from models.database import Session as DbSession
+from models.database import Session as DbSession, give_back
 from models.delivery_plan import DeliveryPlan
 from models.enum import DeliveryLotState
 from models.lot_config import LotConfig
@@ -63,8 +63,6 @@ MAX_RERUNS = 100
 # solution. Further requests queue without a thread or a database connection.
 READ_THREADS = anyio.CapacityLimiter(8)
 WRITE_THREADS = anyio.CapacityLimiter(3)
-# Giving a connection back never queues behind requests that are waiting for one.
-RELEASE_THREADS = anyio.CapacityLimiter(2)
 
 
 def _route(method: str, path: str, threads: anyio.CapacityLimiter, **options):
@@ -73,7 +71,7 @@ def _route(method: str, path: str, threads: anyio.CapacityLimiter, **options):
         @wraps(fn)
         async def run(**kwargs):
             # The authorization already took a connection: give it back before queueing for a thread.
-            await anyio.to_thread.run_sync(_release, kwargs["db"], limiter=RELEASE_THREADS)
+            await give_back(kwargs["db"])
             return await anyio.to_thread.run_sync(partial(fn, **kwargs), limiter=threads)
         router.add_api_route(path, run, methods=[method], **options)
         return fn
