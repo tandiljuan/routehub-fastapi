@@ -4,19 +4,26 @@ With SMART_IMPORT_ENABLED=false (default) these routes return 404 and the
 legacy upload path is unchanged. With true, RouteHub authenticates (API key
 → company) and forwards multipart/JSON to the private smart-import service.
 Browsers never talk to smart-import directly in production.
+
+Smart-import can take minutes to answer. These routes wait for it in threads of their own and without a database
+connection (libs/slow_service.py), so a slow import does not stop the rest of the API.
 """
 from __future__ import annotations
 
 import logging
 import os
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
+from libs.slow_service import release, slow_route
 from libs.tenant.context import CompanyDep, assert_company_match
 from models.database import Session as DbSession, give_back
 from models.smart_import_job import SmartImportJob
@@ -39,6 +46,11 @@ router = APIRouter(
     prefix="/imports/smart",
     tags=["smart-import"],
 )
+# Threads that may wait for smart-import at once, per process. The web polls the reads while an import runs; the
+# calls that start work have their own, so neither holds the other back.
+READ_THREADS = anyio.CapacityLimiter(8)
+WORK_THREADS = anyio.CapacityLimiter(4)
+_route = partial(slow_route, router)
 
 
 def _require_enabled() -> None:
@@ -114,8 +126,9 @@ def _rewrite_links(body: Any) -> Any:
     return body
 
 
-def _authorize_job(db: DbSession, job_id: str, company_id: int) -> SmartImportJob:
-    """Resolve a job id within the caller's workspace, or 404.
+def _authorize_job(db: DbSession, job_id: str, company_id: int) -> None:
+    """404 unless the job belongs to the caller's workspace. Then the connection goes back to the pool: what follows
+    is the call to smart-import.
 
     Smart Import is workspace-blind: it will serve, download or re-geocode any
     id it is handed. This is the only thing standing between one workspace and
@@ -124,7 +137,7 @@ def _authorize_job(db: DbSession, job_id: str, company_id: int) -> SmartImportJo
     """
     row = db.get(SmartImportJob, job_id)
     assert_company_match(row, company_id, "Smart Import job")
-    return row
+    release(db)
 
 
 def _remember_job(db: DbSession, body: Any, company_id: int, filename: str | None) -> None:
@@ -161,8 +174,8 @@ def _raise_upstream_error(res: httpx.Response) -> None:
     raise HTTPException(status_code=res.status_code, detail=detail)
 
 
-@router.get("/health", summary="Smart Import upstream health (proxied)")
-def smart_import_health():
+@_route("GET", "/health", READ_THREADS, summary="Smart Import upstream health (proxied)")
+def smart_import_health(db: DbSession):
     _require_enabled()
     try:
         with httpx.Client(timeout=5.0) as client:
@@ -177,8 +190,8 @@ def smart_import_health():
     return res.json()
 
 
-@router.get("/coverage", summary="OSM PBF coverage at a point")
-def smart_import_coverage(lat: float = Query(...), lon: float = Query(...)):
+@_route("GET", "/coverage", READ_THREADS, summary="OSM PBF coverage at a point")
+def smart_import_coverage(db: DbSession, lat: float = Query(...), lon: float = Query(...)):
     """Declared before ``/{job_id}`` so ``coverage`` is not parsed as an id."""
     _require_enabled()
     try:
@@ -264,11 +277,11 @@ async def smart_import_create(
     if res.status_code >= 400:
         _raise_upstream_error(res)
     body = res.json()
-    _remember_job(db, body, company_id, file.filename)
+    await run_in_threadpool(_remember_job, db, body, company_id, file.filename)
     return _rewrite_links(body)
 
 
-@router.get("/{job_id}", summary="Get Smart Import job")
+@_route("GET", "/{job_id}", READ_THREADS, summary="Get Smart Import job")
 def smart_import_get(job_id: str, db: DbSession, company_id: CompanyDep):
     _require_enabled()
     _authorize_job(db, job_id, company_id)
@@ -285,7 +298,7 @@ def smart_import_get(job_id: str, db: DbSession, company_id: CompanyDep):
     return _rewrite_links(res.json())
 
 
-@router.put("/{job_id}/mapping", summary="Confirm column mapping and re-normalize")
+@_route("PUT", "/{job_id}/mapping", WORK_THREADS, summary="Confirm column mapping and re-normalize")
 def smart_import_mapping(
     job_id: str,
     db: DbSession,
@@ -337,7 +350,7 @@ def smart_import_mapping(
     return _rewrite_links(res.json())
 
 
-@router.get("/{job_id}/preview", summary="Preview the resulting rows")
+@_route("GET", "/{job_id}/preview", READ_THREADS, summary="Preview the resulting rows")
 def smart_import_preview(
     job_id: str,
     db: DbSession,
@@ -367,11 +380,11 @@ def smart_import_preview(
     return res.json()
 
 
-@router.delete("/{job_id}", summary="Delete a Smart Import job", status_code=204)
+@_route("DELETE", "/{job_id}", WORK_THREADS, summary="Delete a Smart Import job", status_code=204)
 def smart_import_delete(job_id: str, db: DbSession, company_id: CompanyDep):
     """Delete the job and its artifacts."""
     _require_enabled()
-    row = _authorize_job(db, job_id, company_id)
+    _authorize_job(db, job_id, company_id)
     try:
         with httpx.Client(timeout=SMART_IMPORT_TIMEOUT) as client:
             res = client.delete(_upstream(f"/imports/{job_id}"))
@@ -384,12 +397,14 @@ def smart_import_delete(job_id: str, db: DbSession, company_id: CompanyDep):
         _raise_upstream_error(res)
     # Drop the ownership row only once upstream confirmed: if this failed first,
     # the job would survive with nobody able to reach it.
-    db.delete(row)
-    db.commit()
+    row = db.get(SmartImportJob, job_id)
+    if row is not None:  # else a second delete got here first
+        db.delete(row)
+        db.commit()
     return Response(status_code=204)
 
 
-@router.get("/{job_id}/progress", summary="Poll Smart Import job progress")
+@_route("GET", "/{job_id}/progress", READ_THREADS, summary="Poll Smart Import job progress")
 def smart_import_progress(job_id: str, db: DbSession, company_id: CompanyDep):
     _require_enabled()
     _authorize_job(db, job_id, company_id)
@@ -406,7 +421,7 @@ def smart_import_progress(job_id: str, db: DbSession, company_id: CompanyDep):
     return res.json()
 
 
-@router.get("/{job_id}/issues", summary="Row-level issues for a job")
+@_route("GET", "/{job_id}/issues", READ_THREADS, summary="Row-level issues for a job")
 def smart_import_issues(job_id: str, db: DbSession, company_id: CompanyDep):
     _require_enabled()
     _authorize_job(db, job_id, company_id)
@@ -423,7 +438,7 @@ def smart_import_issues(job_id: str, db: DbSession, company_id: CompanyDep):
     return res.json()
 
 
-@router.get("/{job_id}/download", summary="Download flat/nested/geocoded artifact")
+@_route("GET", "/{job_id}/download", READ_THREADS, summary="Download flat/nested/geocoded artifact")
 def smart_import_download(
     job_id: str,
     db: DbSession,
@@ -449,7 +464,7 @@ def smart_import_download(
     return Response(content=res.content, media_type=content_type, status_code=res.status_code)
 
 
-@router.post("/{job_id}/geocode", summary="Trigger geocode (explicit)", status_code=202)
+@_route("POST", "/{job_id}/geocode", WORK_THREADS, summary="Trigger geocode (explicit)", status_code=202)
 def smart_import_geocode(
     job_id: str,
     db: DbSession,

@@ -79,7 +79,9 @@ class SlowService:
         return httpx.Response(200, json=item)
 
 
-class TestSlowService(unittest.TestCase):
+class SlowServiceCase(unittest.TestCase):
+    """The real app on a small pool, with a service that waits. Also the base of test_smart_import_slow.py."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -127,13 +129,14 @@ class TestSlowService(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, what)
             time.sleep(0.01)
 
-    def _call(self, method, path):
-        return self.http.request(method, path, headers=HEADERS, json={} if method == "POST" else None)
+    def _call(self, method, path, **options):
+        options.setdefault("json", None if method == "GET" else {})
+        return self.http.request(method, path, headers=HEADERS, **options)
 
-    def _another_route_answers_while_waiting(self, method, path, requests, in_service):
+    def _another_route_answers_while_waiting(self, method, path, requests, in_service, **options):
         self.service.answering.clear()
         with ThreadPoolExecutor(requests) as clients:
-            slow = [clients.submit(self._call, method, path) for _ in range(requests)]
+            slow = [clients.submit(self._call, method, path, **options) for _ in range(requests)]
             try:
                 self._wait_for(lambda: self.service.waiting == in_service, "the requests never reached the service")
                 self._wait_for(lambda: self.engine.pool.checkedout() == 0, "a waiting request holds a connection")
@@ -146,6 +149,8 @@ class TestSlowService(unittest.TestCase):
                 self.service.answering.set()
             return [f.result(timeout=20) for f in slow]
 
+
+class TestSlowService(SlowServiceCase):
     def test_reads_leave_the_rest_of_the_api_working(self):
         threads = int(bks_route.READ_THREADS.total_tokens)
         requests = main.THREADPOOL_LIMIT + POOL_SIZE + 3  # more than the shared threads and the pool together
