@@ -166,6 +166,15 @@ class TestScope(_BksCase):
         items = bks_route.bks_optimizations_list(id=lot_id, db=self.db, company_id=1)["items"]
         self.assertEqual([i["optimization_id"] for i in items], ["bko_000000000001"])  # not another lot's
 
+    def test_a_lot_without_optimizations_does_not_ask_the_service(self):
+        lot_id, _ = self._processed_lot()
+        self.fake.fail = ("list", BksOptimizerError("unreachable"))  # it answers with the service down too
+        self.assertEqual(bks_route.bks_optimizations_list(id=lot_id, db=self.db, company_id=1), {"items": []})
+        self.assertEqual(self.fake.calls, [])
+        with self.assertRaises(HTTPException) as e:  # still only for the caller's lots
+            bks_route.bks_optimizations_list(id=lot_id, db=self.db, company_id=2)
+        self.assertEqual(e.exception.status_code, 404)
+
 
 class TestSelect(_BksCase):
     def _select(self, lot_id):

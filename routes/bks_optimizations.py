@@ -317,6 +317,8 @@ def bks_optimizations_list(id: int, db: DbSession, company_id: CompanyDep):
     links = {r.optimization_id: _links(r) for r in db.exec(
         select(BksOptimization).where(BksOptimization.delivery_lot_id == lot_id)).all()}
     release(db)
+    if not links:  # most lots: the web asks for every plan it opens or lists, and the service has nothing to add
+        return {"items": []}
     try:
         items = client.list(company_id, lot_id=str(lot_id))
     except BksOptimizerError as exc:
